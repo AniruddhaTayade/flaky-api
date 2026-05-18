@@ -4,7 +4,7 @@ from typing import Optional
 from urllib.parse import urlparse
 from app.config import settings
 from app.models import Framework, GenerateResponse, TestFile
-from app.utils.prompt import build_prompt
+from app.utils.prompt import build_prompt, build_short_prompt, build_screenshot_prompt, extract_elements_from_context, build_page_object_class
 
 
 async def generate_tests(
@@ -13,35 +13,58 @@ async def generate_tests(
     screenshot_b64: Optional[str],
     url: str
 ) -> GenerateResponse:
-    prompt = build_prompt(framework, page_context, url)
+    print(f"[DEBUG] page_context for {url} (first 500 chars):\n{page_context[:500] if page_context else 'EMPTY'}\n")
+    print(f"[DEBUG] screenshot_b64 provided: {screenshot_b64 is not None}")
 
-    messages = []
-    if screenshot_b64:
-        messages = [{
-            "role": "user",
-            "content": [
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": f"data:image/jpeg;base64,{screenshot_b64}"
-                    }
-                },
-                {
-                    "type": "text",
-                    "text": prompt
-                }
-            ]
-        }]
+    # If screenshot is provided, use screenshot-specific prompt and vision model
+    use_screenshot_mode = screenshot_b64 is not None
+    model_to_use = settings.VISION_MODEL if use_screenshot_mode else settings.PRIMARY_MODEL
+    print(f"[DEBUG] Using model: {model_to_use}")
+
+    if not use_screenshot_mode:
+        # Extract elements and build complete PageObject class from scraped context
+        elements = extract_elements_from_context(page_context)
+        element_names = [e['var_name'] for e in elements]
+        pre_built_class = build_page_object_class(elements, framework)
+        print(f"[DEBUG] Extracted {len(elements)} elements: {element_names}")
+        print(f"[DEBUG] Pre-built PageObject class:\n{pre_built_class}\n")
     else:
-        messages = [{
-            "role": "user",
-            "content": prompt
-        }]
+        print(f"[DEBUG] Screenshot mode - AI will identify elements from image")
 
-    models = [settings.PRIMARY_MODEL, settings.FALLBACK_MODEL]
     last_error = None
 
-    for model in models:
+    for attempt in range(2):
+        if use_screenshot_mode:
+            prompt = build_screenshot_prompt(framework, url)
+        else:
+            use_short_prompt = attempt > 0
+            prompt = build_short_prompt(framework, page_context, url) if use_short_prompt else build_prompt(framework, page_context, url)
+
+        print(f"[DEBUG] Attempt {attempt + 1}, prompt length: {len(prompt)} chars, screenshot_mode: {use_screenshot_mode}")
+
+        messages = []
+        if screenshot_b64:
+            messages = [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:image/jpeg;base64,{screenshot_b64}"
+                        }
+                    },
+                    {
+                        "type": "text",
+                        "text": prompt
+                    }
+                ]
+            }]
+        else:
+            messages = [{
+                "role": "user",
+                "content": prompt
+            }]
+
         try:
             async with httpx.AsyncClient(timeout=120.0) as client:
                 response = await client.post(
@@ -53,12 +76,18 @@ async def generate_tests(
                         "Content-Type": "application/json"
                     },
                     json={
-                        "model": model,
+                        "model": model_to_use,
                         "messages": messages,
                         "max_tokens": 4000,
                         "temperature": 0.1
                     }
                 )
+
+                if response.status_code == 400:
+                    print(f"[ERROR] OpenRouter 400: {response.text}")
+                    last_error = Exception(f"HTTP 400: {response.text}")
+                    continue
+
                 response.raise_for_status()
                 data = response.json()
                 content = data["choices"][0]["message"]["content"]
@@ -74,11 +103,17 @@ async def generate_tests(
                     summary=f"Generated {test_count} tests for {url}",
                     test_count=test_count
                 )
+        except httpx.HTTPStatusError as e:
+            print(f"[ERROR] HTTP error on attempt {attempt + 1}: {e.response.status_code}")
+            print(f"[ERROR] Response body: {e.response.text}")
+            last_error = e
+            continue
         except Exception as e:
+            print(f"[ERROR] Exception on attempt {attempt + 1}: {e}")
             last_error = e
             continue
 
-    raise Exception(f"All models failed: {last_error}")
+    raise Exception(f"All attempts failed: {last_error}")
 
 
 def parse_generated_code(content: str, framework: Framework, url: str) -> list[TestFile]:
@@ -142,3 +177,15 @@ def count_tests(files: list[TestFile]) -> int:
     for f in files:
         count += f.content.count('def test_')
     return max(count, 1)
+
+
+def generate_tests_sync(framework, page_context, screenshot_b64, url):
+    import asyncio
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        return loop.run_until_complete(
+            generate_tests(framework, page_context, screenshot_b64, url)
+        )
+    finally:
+        loop.close()
