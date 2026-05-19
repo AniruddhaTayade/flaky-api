@@ -160,8 +160,11 @@ async def websocket_endpoint(websocket: WebSocket, job_id: str):
             }
 
             if current_status != last_status:
-                if job.get("status") == "complete" and job.get("result"):
-                    current_status["result"] = job["result"]
+                if job.get("status") == "complete":
+                    if job.get("result"):
+                        current_status["result"] = job["result"]
+                    if job.get("report_url"):
+                        current_status["report_url"] = job["report_url"]
                 await websocket.send_json(current_status)
                 last_status = current_status.copy()
 

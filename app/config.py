@@ -18,6 +18,14 @@ class Settings(BaseSettings):
     DATABASE_URL: str = ""
     REDIS_URL: str = ""
 
+    # Azure settings
+    AZURE_STORAGE_CONNECTION_STRING: str = ""
+    AZURE_STORAGE_ACCOUNT: str = "flakystorage2000"
+    AZURE_STORAGE_CONTAINER: str = "reports"
+    AZURE_RESOURCE_GROUP: str = "flaky-rg"
+    AZURE_SUBSCRIPTION_ID: str = ""
+    AZURE_LOCATION: str = "eastus"
+
     model_config = {
         "env_file": ".env",
         "env_file_encoding": "utf-8",

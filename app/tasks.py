@@ -111,17 +111,45 @@ def generate_tests_task(self, job_id: str, url: str,
         )
 
         update_job(job_id, status="executing", step=3)
-        time.sleep(2)
 
-        result_json = json.dumps(result.dict())
-        update_job(
-            job_id,
-            status="complete",
-            step=4,
-            result=result_json
-        )
+        # Run tests in ACI (optional - fails gracefully)
+        report_url = None
+        try:
+            from app.services.aci_runner import run_aci_tests
+            print(f"[DEBUG] Starting ACI test runner...")
+            report_url = run_aci_tests(job_id, result.files, framework)
+            if report_url:
+                print(f"[DEBUG] ACI test complete, report at: {report_url}")
+            else:
+                print(f"[DEBUG] ACI test did not produce a report")
+        except Exception as e:
+            print(f"[DEBUG] ACI runner failed (non-fatal): {e}")
 
-        return {"job_id": job_id, "status": "complete"}
+        # Store result with report_url
+        result_dict = result.dict()
+        if report_url:
+            result_dict["report_url"] = report_url
+
+        result_json = json.dumps(result_dict)
+
+        # Update job with report_url in Redis
+        try:
+            r = _get_redis_client()
+            job_key = f"flaky:job:{job_id}"
+            job_data_raw = r.get(job_key)
+            if job_data_raw:
+                job_data = json.loads(job_data_raw)
+                job_data["report_url"] = report_url
+                job_data["status"] = "complete"
+                job_data["current_step"] = 4
+                job_data["result"] = result_json
+                r.setex(job_key, 3600, json.dumps(job_data))
+            else:
+                update_job(job_id, status="complete", step=4, result=result_json)
+        except Exception:
+            update_job(job_id, status="complete", step=4, result=result_json)
+
+        return {"job_id": job_id, "status": "complete", "report_url": report_url}
 
     except Exception as e:
         update_job(
